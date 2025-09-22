@@ -1,0 +1,437 @@
+#!/usr/bin/env bash
+# create_free_deposit_project.sh
+# Usage: save this file, make executable (chmod +x ./create_free_deposit_project.sh) and run.
+# This script creates a full-stack project (frontend + backend) matching the UI + API
+# described earlier. It writes files into ./free-deposit-project. Then you can
+# `cd free-deposit-project/backend && npm install` and `cd ../frontend && npm install`.
+#
+# NOTE: you must have node/npm installed. This script does not run npm install automatically.
+
+set -e
+
+ROOT_DIR="free-deposit-project"
+BACKEND_DIR="$ROOT_DIR/backend"
+FRONTEND_DIR="$ROOT_DIR/frontend"
+SRC_DIR="$FRONTEND_DIR/src"
+COMP_DIR="$SRC_DIR/components"
+
+echo "Creating project structure in ./$ROOT_DIR ..."
+rm -rf "$ROOT_DIR"
+mkdir -p "$BACKEND_DIR/models" "$BACKEND_DIR/uploads" "$COMP_DIR"
+
+########################
+# BACKEND files
+########################
+
+cat > "$BACKEND_DIR/package.json" <<'JSON'
+{
+  "name": "free-deposit-backend",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "mongoose": "^7.0.0",
+    "multer": "^1.4.5",
+    "dotenv": "^16.0.0"
+  },
+  "devDependencies": {
+    "nodemon": "^2.0.22"
+  }
+}
+JSON
+
+cat > "$BACKEND_DIR/models/Claim.js" <<'JS'
+const mongoose = require('mongoose');
+
+const ClaimSchema = new mongoose.Schema({
+  amount: { type: Number, required: true },
+  qrFilename: { type: String, required: true },
+  tasks: {
+    type: [Boolean],
+    default: []
+  },
+  createdAt: { type: Date, default: Date.now }
+});
+
+module.exports = mongoose.model('Claim', ClaimSchema);
+JS
+
+cat > "$BACKEND_DIR/server.js" <<'JS'
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+const Claim = require('./models/Claim');
+
+require('dotenv').config();
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// Serve uploaded files
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+
+// Ensure uploads folder exists
+const UPLOAD_DIR = path.join(__dirname, 'uploads');
+if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR);
+
+// Multer config
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, UPLOAD_DIR),
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname);
+    const name = `${Date.now()}-${Math.random().toString(36).slice(2,9)}${ext}`;
+    cb(null, name);
+  }
+});
+const upload = multer({
+  storage,
+  fileFilter: (req, file, cb) => {
+    const allowed = ['image/jpeg', 'image/png', 'image/jpg'];
+    cb(null, allowed.includes(file.mimetype));
+  },
+  limits: { fileSize: 5 * 1024 * 1024 } // 5MB
+});
+
+// Connect to MongoDB
+const MONGO = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/free_deposit';
+mongoose.connect(MONGO, { useNewUrlParser: true, useUnifiedTopology: true })
+  .then(()=>console.log('MongoDB connected'))
+  .catch(err=>console.error('MongoDB error', err));
+
+// POST /api/claim
+// fields: amount (number), tasks (JSON array), file: qr
+app.post('/api/claim', upload.single('qr'), async (req, res) => {
+  try {
+    const { amount, tasks } = req.body;
+    const parsedAmount = Number(amount);
+    if (!parsedAmount || parsedAmount < 200 || parsedAmount > 50000) {
+      // delete file if invalid
+      if (req.file) fs.unlinkSync(req.file.path);
+      return res.status(400).json({ error: 'Amount must be between 200 and 50000' });
+    }
+    if (!req.file) return res.status(400).json({ error: 'QR file required' });
+
+    let tasksArr;
+    try {
+      tasksArr = typeof tasks === 'string' ? JSON.parse(tasks) : tasks;
+      if (!Array.isArray(tasksArr)) throw new Error();
+    } catch (e) {
+      // delete file if invalid
+      if (req.file) fs.unlinkSync(req.file.path);
+      return res.status(400).json({ error: 'Tasks must be an array' });
+    }
+
+    // Ensure tasks are booleans
+    tasksArr = tasksArr.map(t => !!t);
+
+    // Save claim
+    const claim = new Claim({
+      amount: parsedAmount,
+      qrFilename: req.file.filename,
+      tasks: tasksArr
+    });
+    await claim.save();
+    res.json({
+      message: 'Claim submitted',
+      claimId: claim._id,
+      qrUrl: `/uploads/${req.file.filename}`
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// simple health
+app.get('/', (req, res) => res.send('OK'));
+
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, () => console.log(`Server running on ${PORT}`));
+JS
+
+cat > "$BACKEND_DIR/.env" <<'ENV'
+MONGO_URI=mongodb://127.0.0.1:27017/free_deposit
+PORT=4000
+ENV
+
+########################
+# FRONTEND files (Vite + React + Tailwind)
+########################
+
+cat > "$FRONTEND_DIR/package.json" <<'JSON'
+{
+  "name": "free-deposit-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "axios": "^1.4.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {
+    "autoprefixer": "^10.4.14",
+    "postcss": "^8.4.24",
+    "tailwindcss": "^3.5.8",
+    "vite": "^5.0.0",
+    "@vitejs/plugin-react": "^4.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  }
+}
+JSON
+
+cat > "$FRONTEND_DIR/tailwind.config.js" <<'TWD'
+module.exports = {
+  content: ["./index.html", "./src/**/*.{js,jsx,ts,tsx}"],
+  theme: {
+    extend: {
+      colors: {
+        neonGreen: '#00ff9c',
+        cyanLight: '#50f0ff',
+        darkBg: '#071226'
+      },
+      boxShadow: {
+        'neon': '0 10px 30px rgba(16,185,129,0.15), 0 6px 18px -6px rgba(16,185,129,0.45)'
+      }
+    }
+  },
+  plugins: []
+}
+TWD
+
+cat > "$FRONTEND_DIR/postcss.config.js" <<'PC'
+module.exports = {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {},
+  },
+}
+PC
+
+cat > "$FRONTEND_DIR/index.html" <<'HTML'
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Free Deposit Claim</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/index.jsx"></script>
+  </body>
+</html>
+HTML
+
+cat > "$SRC_DIR/main.css" <<'CSS'
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  @apply bg-gradient-to-b from-slate-900 to-slate-800;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+}
+
+/* neon glow for headings */
+.neon {
+  text-shadow: 0 2px 10px rgba(16,185,129,0.85);
+}
+CSS
+
+cat > "$SRC_DIR/index.jsx" <<'JSX'
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './main.css';
+
+createRoot(document.getElementById('root')).render(<App />);
+JSX
+
+cat > "$SRC_DIR/App.jsx" <<'JSX'
+import React from 'react';
+import FreeDepositClaim from './components/FreeDepositClaim';
+
+export default function App(){
+  return (
+    <div className="min-h-screen flex items-center justify-center p-6">
+      <FreeDepositClaim />
+    </div>
+  );
+}
+JSX
+
+cat > "$COMP_DIR/FreeDepositClaim.jsx" <<'COMP'
+import React, { useState } from 'react';
+import axios from 'axios';
+
+const presets = [200, 500, 800, 1000, 2000, 3000];
+
+export default function FreeDepositClaim(){
+  const [step, setStep] = useState(1);
+  const [selected, setSelected] = useState(null);
+  const [custom, setCustom] = useState('');
+  const [qrFile, setQrFile] = useState(null);
+  const [joined, setJoined] = useState([false, false, false]);
+  const [loading, setLoading] = useState(false);
+
+  const effectiveAmount = () => {
+    if (selected) return selected;
+    const v = Number(custom.replace(/[^0-9]/g, '')) || null;
+    return v;
+  };
+
+  const handleProceed = () => {
+    const amt = effectiveAmount();
+    if (!amt || amt < 200 || amt > 50000) {
+      alert('Amount should be between 200 and 50000');
+      return;
+    }
+    setStep(2);
+  };
+
+  const handleFile = (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    if (!['image/jpeg','image/png','image/jpg'].includes(f.type)) {
+      alert('Only JPG/PNG allowed');
+      return;
+    }
+    setQrFile(f);
+  };
+
+  const toggleJoin = (idx) => {
+    setJoined(s => s.map((v,i)=> i===idx ? !v : v));
+  };
+
+  const allDone = qrFile && joined.every(Boolean);
+
+  const submitClaim = async () => {
+    if (!allDone) return alert('Upload QR and complete all joins first');
+    try {
+      setLoading(true);
+      const form = new FormData();
+      form.append('amount', effectiveAmount());
+      form.append('qr', qrFile);
+      form.append('tasks', JSON.stringify(joined));
+      // change URL if backend is at different host
+      const res = await axios.post('http://localhost:4000/api/claim', form, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      alert('Claim submitted! ID: ' + res.data.claimId);
+      // reset
+      setStep(1);
+      setSelected(null);
+      setCustom('');
+      setQrFile(null);
+      setJoined([false,false,false]);
+    } catch(err){
+      console.error(err);
+      alert(err?.response?.data?.error || 'Submission failed');
+    } finally { setLoading(false); }
+  };
+
+  return (
+    <div className="w-full max-w-md rounded-2xl bg-slate-900/80 p-6 shadow-2xl ring-1 ring-white/5">
+      {step === 1 && (
+        <div>
+          <div className="flex items-center gap-3 mb-4">
+            <div className="w-12 h-12 rounded bg-gradient-to-r from-emerald-400 to-cyan-400 flex items-center justify-center text-black font-bold">💳</div>
+            <div>
+              <h2 className="text-2xl text-white font-semibold neon">Free Deposit Claim</h2>
+              <p className="text-sm text-slate-400">Select or enter an amount to claim</p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3 mb-4">
+            {presets.map(p => (
+              <button key={p} onClick={() => { setSelected(p); setCustom(''); }}
+                className={`py-3 rounded-lg text-sm font-medium focus:outline-none transition-shadow ${selected === p ? 'bg-gradient-to-r from-emerald-400 to-cyan-400 text-black shadow-neon' : 'bg-slate-800 text-slate-200'}`}>
+                ₹{p >= 1000 ? `${p/1000}K` : p}
+              </button>
+            ))}
+          </div>
+
+          <div className="mb-4">
+            <div className="flex items-center">
+              <span className="px-3 py-2 bg-slate-800 rounded-l-lg text-slate-200">₹</span>
+              <input value={custom} onChange={(e)=>{ setCustom(e.target.value.replace(/[^0-9]/g, '')); setSelected(null);}}
+                placeholder="Enter Amount (200-50000)"
+                className="w-full px-3 py-2 bg-slate-800 rounded-r-lg focus:outline-none text-slate-200" />
+            </div>
+          </div>
+
+          <button onClick={handleProceed} className="w-full py-3 rounded-xl font-semibold text-black bg-gradient-to-r from-emerald-300 to-cyan-300 shadow-lg">
+            Proceed to Claim
+          </button>
+        </div>
+      )}
+
+      {step === 2 && (
+        <div>
+          <h2 className="text-2xl text-white font-semibold neon mb-2">Claim Your Reward</h2>
+          <p className="text-sm text-slate-400 mb-4">Upload QR & Join all channels to unlock.</p>
+
+          <label className="block border-2 border-dashed border-slate-700 rounded-lg p-4 mb-4 cursor-pointer">
+            <div className="w-full h-28 rounded-md flex items-center justify-center bg-slate-800/60">
+              {qrFile ? <img src={URL.createObjectURL(qrFile)} alt="qr" className="max-h-24 object-contain" /> : <div className="text-slate-400">Upload Payment QR Code (JPG, PNG, JPEG)</div>}
+            </div>
+            <input type="file" accept="image/png,image/jpeg,image/jpg" className="hidden" onChange={handleFile} />
+          </label>
+
+          <div className="mb-4">
+            <div className="text-slate-300 mb-2">Complete Tasks</div>
+            <div className="grid grid-cols-1 gap-3">
+              {['Join Telegram Channel A', 'Join Telegram Channel B', 'Join Telegram Channel C'].map((t,i)=>(
+                <div key={t} className="flex items-center justify-between bg-slate-800 rounded-lg px-4 py-3">
+                  <div className="text-slate-200">{t}</div>
+                  <div className="flex items-center gap-2">
+                    <button onClick={()=>toggleJoin(i)} className={`px-3 py-1 rounded-md text-sm font-medium ${joined[i] ? 'bg-emerald-500 text-black' : 'bg-slate-700 text-slate-200'}`}>
+                      {joined[i] ? 'Joined' : 'Join'}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <button disabled={!allDone || loading} onClick={submitClaim}
+            className={`w-full py-3 rounded-xl font-semibold mt-2 ${allDone ? 'bg-gradient-to-r from-emerald-300 to-cyan-300 text-black' : 'bg-slate-700 text-slate-400 cursor-not-allowed'}`}>
+            {loading ? 'Submitting...' : 'Submit Claim'}
+          </button>
+
+          <button onClick={()=>setStep(1)} className="w-full py-2 rounded-md mt-3 bg-slate-800 text-slate-300">Go Back</button>
+        </div>
+      )}
+    </div>
+  );
+}
+COMP
+
+########################
+# DONE
+########################
+
+echo "Project scaffold created at: ./$ROOT_DIR"
+echo ""
+echo "Next steps:"
+echo "1) Backend: cd $BACKEND_DIR && npm install"
+echo "   Then run: npm run dev  (ensure MongoDB is running locally or update .env MONGO_URI)"
+echo ""
+echo "2) Frontend: cd $FRONTEND_DIR && npm install"
+echo "   Then run: npm run dev"
+echo ""
+echo "Remember to set up MongoDB locally or point MONGO_URI in backend/.env to your DB."
+echo "If you want, you can now create a new git repo in $ROOT_DIR and push to GitHub."
